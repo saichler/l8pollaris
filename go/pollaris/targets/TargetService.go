@@ -44,7 +44,7 @@ var Links TargetLinks
 // Activate initializes and registers the Targets service with the VNic.
 // It establishes a PostgreSQL database connection, creates the ORM service,
 // sets up lifecycle callbacks, and configures web service endpoints.
-// After activation, it starts the InitTargets goroutine to restore target state.
+// After activation, it starts the InitTargets goroutine, which keeps the Up targets polled.
 // Parameters:
 //   - creds: credential identifier for database authentication
 //   - dbname: PostgreSQL database name
@@ -58,7 +58,7 @@ func Activate(creds, dbname string, vnic ifs.IVNic) {
 	db := openDBConection(realdb, user, pass, port)
 	p := postgres.NewPostgres(db, vnic.Resources())
 
-	callback := newTargetCallback(p)
+	callback := newTargetCallback(p, vnic)
 
 	sla := ifs.NewServiceLevelAgreement(&persist.OrmService{}, ServiceName, ServiceArea, true, callback)
 	sla.SetServiceItem(&l8tpollaris.L8PTarget{})

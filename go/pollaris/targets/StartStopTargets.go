@@ -14,116 +14,59 @@
 package targets
 
 import (
-	"bytes"
 	"fmt"
-	"github.com/saichler/l8bus/go/overlay/health"
+
 	"github.com/saichler/l8pollaris/go/types/l8tpollaris"
-	"github.com/saichler/l8ql/go/gsql/interpreter"
 	"github.com/saichler/l8srlz/go/serialize/object"
 	"github.com/saichler/l8types/go/ifs"
-	"github.com/saichler/l8utils/go/utils/strings"
-	"strconv"
-	"time"
 )
 
-// startStopAll performs bulk start or stop operations on all targets of a specific type.
-// Only the service leader executes this operation to ensure consistency.
-// The method:
-// 1. Queries targets by inventory type and current state (opposite of desired state)
-// 2. Updates target states in the database in batches of 500
-// 3. For UP state: uses round-robin to distribute targets across collectors
-// 4. For DOWN state: multicasts to all collectors to stop the target
-// A small delay (10 microseconds) is added between sends to prevent overwhelming collectors.
+// writeBatch is how many targets are written to the database at once.
+const writeBatch = 500
+
+// startStopAll starts or stops all the targets of a type. Only the service leader
+// does it. It updates the state of the targets in the database, and then:
+//   - Up: asks for a sync, which sends each collector its targets. This is done
+//     even if no state changed, so it also recovers targets that are already Up.
+//   - Down: tells all the collectors to stop each target.
 func (this *TargetCallback) startStopAll(state l8tpollaris.L8PTargetState, typ l8tpollaris.L8PTargetType, vnic ifs.IVNic) {
-	leader := vnic.Resources().Services().GetLeader(ServiceName, ServiceArea)
-	if leader != vnic.Resources().SysConfig().LocalUuid {
+	r := vnic.Resources()
+	if r.Services().GetLeader(ServiceName, ServiceArea) != r.SysConfig().LocalUuid {
 		return
 	}
 
-	gsql := strings.New("select * from L8PTarget where InventoryType=")
-	gsql.Add(gsql.StringOf(typ))
-	gsql.Add(" and (State=0 or State=")
+	opposite := l8tpollaris.L8PTargetState_Down
 	switch state {
 	case l8tpollaris.L8PTargetState_Up:
-		gsql.Add(strconv.Itoa(int(l8tpollaris.L8PTargetState_Down)))
 	case l8tpollaris.L8PTargetState_Down:
-		gsql.Add(strconv.Itoa(int(l8tpollaris.L8PTargetState_Up)))
+		opposite = l8tpollaris.L8PTargetState_Up
 	default:
-		vnic.Resources().Logger().Error("Not Supported Target State ", state.String())
+		r.Logger().Error("Not Supported Target State ", state.String())
 		return
 	}
-	gsql.Add(") limit 500 page ")
-	fmt.Println("query is:", gsql.String())
 
-	collectorService := ""
-	collectorArea := byte(0)
-	page := 0
-	targets := make([]*l8tpollaris.L8PTarget, 0)
-	for {
-		buff := bytes.Buffer{}
-		buff.Write(gsql.Bytes())
-		buff.WriteString(strconv.Itoa(page))
-		q, e := interpreter.NewQuery(buff.String(), vnic.Resources())
-		if e != nil {
-			panic(e)
-		}
-		resp := this.iorm.Read(q, vnic.Resources())
-		if resp.Error() != nil {
-			fmt.Println(resp.Error().Error())
-			break
-		}
-		if resp.Elements() == nil || len(resp.Elements()) == 0 {
-			fmt.Println("Empty Result")
-			break
-		}
-		if resp.Element() == nil {
-			fmt.Println("Element is nil")
-			break
-		}
-		fmt.Println("Size of elements=", len(resp.Elements()))
-		for _, elem := range resp.Elements() {
-			item := elem.(*l8tpollaris.L8PTarget)
-			item.State = state
-			targets = append(targets, item)
-			if collectorService == "" {
-				collectorService, collectorArea = Links.Collector(item.LinksId)
-			}
-		}
-		page++
+	targets, err := this.readTargets(fmt.Sprintf("InventoryType=%d and (State=0 or State=%d)", typ, opposite), vnic)
+	if err != nil {
+		r.Logger().Error("Targets: cannot read the targets to change to ", state.String(), ": ", err.Error())
+		return
 	}
-
-	fmt.Println("Sending start/stop to ", collectorService, " ", collectorArea)
-
-	bulk := make([]*l8tpollaris.L8PTarget, 0)
 	for _, target := range targets {
-		bulk = append(bulk, target)
-		if len(bulk) >= 500 {
-			elems := object.New(nil, bulk)
-			err := this.iorm.Write(ifs.PATCH, elems, vnic.Resources())
-			if err != nil {
-				vnic.Resources().Logger().Error(err.Error())
-			}
-			bulk = make([]*l8tpollaris.L8PTarget, 0)
+		target.State = state
+	}
+	for start := 0; start < len(targets); start += writeBatch {
+		batch := targets[start:min(start+writeBatch, len(targets))]
+		if err = this.iorm.Write(ifs.PATCH, object.New(nil, batch), r); err != nil {
+			r.Logger().Error(err.Error())
 		}
 	}
 
-	if len(bulk) > 0 {
-		elems := object.New(nil, bulk)
-		err := this.iorm.Write(ifs.PATCH, elems, vnic.Resources())
-		if err != nil {
-			vnic.Resources().Logger().Error(err.Error())
-		}
+	if state == l8tpollaris.L8PTargetState_Up {
+		this.sync.request()
+		return
 	}
-
-	roundRobin := health.NewRoundRobin(collectorService, collectorArea, vnic.Resources())
 	for _, target := range targets {
-		time.Sleep(time.Microsecond)
-		switch target.State {
-		case l8tpollaris.L8PTargetState_Up:
-			next := roundRobin.Next()
-			vnic.Unicast(next, collectorService, collectorArea, ifs.POST, target)
-		case l8tpollaris.L8PTargetState_Down:
-			vnic.Multicast(collectorService, collectorArea, ifs.POST, target)
+		if err = this.sync.stop(target); err != nil {
+			r.Logger().Error("Targets: cannot stop ", target.TargetId, ": ", err.Error())
 		}
 	}
 }

@@ -13,81 +13,55 @@
 
 // Package targets provides target lifecycle management for the Layer 8 ecosystem.
 // It handles the creation, persistence, and distribution of polling targets
-// to collectors using PostgreSQL for storage and round-robin load balancing
-// for target distribution.
+// to collectors, using PostgreSQL for storage. TargetSync.go decides which
+// collector polls each target and keeps it polled.
 package targets
 
 import (
-	"bytes"
-	"fmt"
-	"github.com/saichler/l8bus/go/overlay/health"
+	"time"
+
 	"github.com/saichler/l8pollaris/go/types/l8tpollaris"
 	"github.com/saichler/l8ql/go/gsql/interpreter"
 	"github.com/saichler/l8types/go/ifs"
-	"strconv"
-	"time"
 )
 
-// InitTargets initializes all targets from the database on service startup.
-// It runs as a goroutine after a 30-second delay to allow the system to stabilize.
-// Only the service leader performs initialization to avoid duplicate operations.
-// The method:
-// 1. Queries all targets from the database in pages of 500
-// 2. Validates IP addresses for each target
-// 3. First multicasts a DOWN state to all collectors (to clear stale state)
-// 4. Then uses round-robin to distribute UP targets across available collectors
+// InitTargets runs as a goroutine, as long as the service does. After a delay
+// that lets the system stabilize, it registers the addresses of the targets that
+// are in the database, so they are not added twice, and starts the sync that
+// keeps the Up targets polled.
 func (this *TargetCallback) InitTargets(vnic ifs.IVNic) {
-	time.Sleep(time.Second * 30)
-	leader := vnic.Resources().Services().GetLeader(ServiceName, ServiceArea)
-	if leader != vnic.Resources().SysConfig().LocalUuid {
-		fmt.Println("Not the leader of this service:", leader)
-		return
+	time.Sleep(SyncStartDelay)
+	targets, err := this.readTargets("", vnic)
+	if err != nil {
+		vnic.Resources().Logger().Error("Targets: cannot read the addresses of the targets: ", err.Error())
 	}
-	gsql := "select * from L8PTarget limit 500 page "
-	page := 0
-	upTargets := make([]*l8tpollaris.L8PTarget, 0)
-	for {
-		buff := bytes.Buffer{}
-		buff.WriteString(gsql)
-		buff.WriteString(strconv.Itoa(page))
-		q, e := interpreter.NewQuery(buff.String(), vnic.Resources())
-		if e != nil {
-			panic(e)
-		}
-		resp := this.iorm.Read(q, vnic.Resources())
-		if resp.Error() != nil {
-			break
-		}
-		if resp.Elements() == nil || len(resp.Elements()) == 0 {
-			break
-		}
-		if resp.Element() == nil {
-			break
-		}
-		for _, elem := range resp.Elements() {
-			item := elem.(*l8tpollaris.L8PTarget)
-			this.validateNewIP(item)
-			if item.State == l8tpollaris.L8PTargetState_Up {
-				upTargets = append(upTargets, item)
-			}
-		}
-		page++
+	for _, target := range targets {
+		this.validateNewIP(target)
 	}
+	this.sync.run()
+}
 
-	cService := ""
-	cArea := byte(0)
-	for _, item := range upTargets {
-		if cService == "" {
-			cService, cArea = Links.Collector(item.LinksId)
+// readTargets reads all the targets that match the criteria, or all the targets
+// if it is empty. It is one query without pages, so a target that changes during
+// the read cannot move another one out of it.
+func (this *TargetCallback) readTargets(criteria string, vnic ifs.IVNic) ([]*l8tpollaris.L8PTarget, error) {
+	gsql := "select * from L8PTarget"
+	if criteria != "" {
+		gsql += " where " + criteria
+	}
+	q, err := interpreter.NewQuery(gsql, vnic.Resources())
+	if err != nil {
+		return nil, err
+	}
+	resp := this.iorm.Read(q, vnic.Resources())
+	if resp.Error() != nil {
+		return nil, resp.Error()
+	}
+	result := make([]*l8tpollaris.L8PTarget, 0, len(resp.Elements()))
+	for _, elem := range resp.Elements() {
+		if target, ok := elem.(*l8tpollaris.L8PTarget); ok && target != nil {
+			result = append(result, target)
 		}
-		item.State = l8tpollaris.L8PTargetState_Down
-		vnic.Multicast(cService, cArea, ifs.POST, item)
 	}
-	fmt.Println("Round Robin for ", len(upTargets), " targets")
-	roundRobin := health.NewRoundRobin(cService, cArea, vnic.Resources())
-	for _, item := range upTargets {
-		item.State = l8tpollaris.L8PTargetState_Up
-		next := roundRobin.Next()
-		vnic.Unicast(next, cService, cArea, ifs.POST, item)
-	}
+	return result, nil
 }

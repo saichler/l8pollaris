@@ -22,7 +22,7 @@ import (
 	. "github.com/saichler/l8test/go/infra/t_resources"
 	. "github.com/saichler/l8test/go/infra/t_topology"
 	. "github.com/saichler/l8types/go/ifs"
-	"github.com/saichler/probler/go/prob/common"
+	"time"
 )
 
 // topo is the global test topology used by all tests.
@@ -34,7 +34,10 @@ var topo *TestTopology
 // initializes the TargetLinks with a mock implementation.
 func init() {
 	Log.SetLogLevel(Trace_Level)
-	targets.Links = &common.Links{}
+	targets.Links = &syncLinks{}
+	targets.SyncStartDelay = time.Second
+	targets.SyncInterval = time.Second * 2
+	targets.SyncDebounce = time.Millisecond * 500
 }
 
 // setup initializes the test topology before tests run.

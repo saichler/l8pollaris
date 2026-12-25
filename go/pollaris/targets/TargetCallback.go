@@ -31,12 +31,16 @@ type TargetCallback struct {
 	addressValidation *sync.Map
 	// iorm is the ORM interface for database operations
 	iorm common.IORM
+	// sync sends the collectors the targets they should poll
+	sync *targetSync
 }
 
 // newTargetCallback creates a new TargetCallback with the given ORM interface.
 // It initializes the address validation map for tracking registered IPs.
-func newTargetCallback(iorm common.IORM) *TargetCallback {
-	return &TargetCallback{addressValidation: &sync.Map{}, iorm: iorm}
+func newTargetCallback(iorm common.IORM, vnic ifs.IVNic) *TargetCallback {
+	callback := &TargetCallback{addressValidation: &sync.Map{}, iorm: iorm}
+	callback.sync = newTargetSync(callback, vnic)
+	return callback
 }
 
 // Before is called before a target operation is persisted.
@@ -97,56 +101,33 @@ func (this *TargetCallback) Before(elem interface{}, action ifs.Action, notifica
 	return nil, true, nil
 }
 
-// After is called after a target operation is persisted.
-// For POST operations with UP state: sends the target to a collector via round-robin
-// For PATCH operations: notifies collectors of state changes
-//   - DOWN state: multicasts to all collectors to stop polling
-//   - UP state: uses round-robin to assign to a specific collector
+// After is called after a target operation is persisted. A target that is now Up
+// is started by the next sync, which is requested here. A target that was changed
+// to Down is stopped right away.
 //
 // Returns (nil, true, error) - the first return value is unused for After callbacks.
 func (this *TargetCallback) After(elem interface{}, action ifs.Action, notification bool, vnic ifs.IVNic) (interface{}, bool, error) {
-	if action == ifs.POST && !notification {
-		target, ok := elem.(*l8tpollaris.L8PTarget)
-		if !ok {
-			return nil, true, errors.New("invalid target")
-		}
-		if target.State == l8tpollaris.L8PTargetState_Up {
-			collectorService, collectorArea := Links.Collector(target.LinksId)
-			vnic.Resources().Logger().Info("Sending target to collector:", collectorService, " area ", collectorArea)
-			err := vnic.RoundRobin(collectorService, collectorArea, ifs.POST, target)
-			if err != nil {
-				return nil, true, err
-			}
-		}
+	if notification || (action != ifs.POST && action != ifs.PUT && action != ifs.PATCH) {
+		return nil, true, nil
 	}
-	if action == ifs.PATCH && !notification {
-		target, ok := elem.(*l8tpollaris.L8PTarget)
-		if !ok {
-			return nil, true, errors.New("invalid target")
+	target, ok := elem.(*l8tpollaris.L8PTarget)
+	if !ok {
+		return nil, true, errors.New("invalid target")
+	}
+	switch target.State {
+	case l8tpollaris.L8PTargetState_Up:
+		this.sync.request()
+	case l8tpollaris.L8PTargetState_Down:
+		if action == ifs.POST {
+			break // a new target, which nothing polls
 		}
-
+		// The patch may have only the ID and the state.
 		currTarget, err := Target(target.TargetId, vnic)
 		if err != nil {
 			return nil, true, err
 		}
-		collectorService, collectorArea := Links.Collector(currTarget.LinksId)
-
-		switch target.State {
-		case l8tpollaris.L8PTargetState_Down:
-			vnic.Resources().Logger().Info("Sending stop target to collector:", collectorService, " area ", collectorArea,
-				" with hosts ", currTarget.Hosts)
-			err = vnic.Multicast(collectorService, collectorArea, ifs.POST, currTarget)
-			if err != nil {
-				return nil, true, err
-			}
-		case l8tpollaris.L8PTargetState_Up:
-			vnic.Resources().Logger().Info("Sending start target to collector:", collectorService, " area ", collectorArea,
-				" with hosts ", currTarget.Hosts)
-			err = vnic.RoundRobin(collectorService, collectorArea, ifs.POST, currTarget)
-			if err != nil {
-				return nil, true, err
-			}
-		}
+		vnic.Resources().Logger().Info("Sending stop target to the collectors, with hosts ", currTarget.Hosts)
+		return nil, true, this.sync.stop(currTarget)
 	}
 	return nil, true, nil
 }

@@ -15,7 +15,6 @@ package tests
 
 import (
 	"fmt"
-	"github.com/saichler/l8pollaris/go/pollaris/targets"
 	"github.com/saichler/l8pollaris/go/types/l8tpollaris"
 	"github.com/saichler/l8srlz/go/serialize/object"
 	"github.com/saichler/probler/go/prob/common"
@@ -33,8 +32,7 @@ import (
 // 5. Waits for collector distribution to complete
 func TestTargetService(t *testing.T) {
 	nic := topo.VnicByVnetNum(2, 2)
-	targets.Activate("admin", "admin", nic)
-	tr, _ := targets.Targets(nic)
+	tr := activateTargets(nic)
 	device := creates.CreateDevice("10.10.10.10", common.NetworkDevice_Links_ID, "sim")
 	resp := tr.Post(object.New(nil, device), nic)
 	if resp.Error() != nil {
