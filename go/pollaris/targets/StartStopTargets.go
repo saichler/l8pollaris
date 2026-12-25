@@ -54,7 +54,12 @@ func (this *TargetCallback) startStopAll(state l8tpollaris.L8PTargetState, typ l
 		target.State = state
 	}
 	for start := 0; start < len(targets); start += writeBatch {
-		batch := targets[start:min(start+writeBatch, len(targets))]
+		// No built-in min: users of this module compile it as Go 1.16.
+		end := start + writeBatch
+		if end > len(targets) {
+			end = len(targets)
+		}
+		batch := targets[start:end]
 		if err = this.iorm.Write(ifs.PATCH, object.New(nil, batch), r); err != nil {
 			r.Logger().Error(err.Error())
 		}
