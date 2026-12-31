@@ -103,10 +103,18 @@ func (this *TargetCallback) Before(elem interface{}, action ifs.Action, notifica
 
 // After is called after a target operation is persisted. A target that is now Up
 // is started by the next sync, which is requested here. A target that was changed
-// to Down is stopped right away.
+// to Down is stopped right away. A deleted target's addresses are free again.
 //
 // Returns (nil, true, error) - the first return value is unused for After callbacks.
 func (this *TargetCallback) After(elem interface{}, action ifs.Action, notification bool, vnic ifs.IVNic) (interface{}, bool, error) {
+	if action == ifs.DELETE && !notification {
+		target, ok := elem.(*l8tpollaris.L8PTarget)
+		if !ok {
+			return nil, true, errors.New("invalid target")
+		}
+		this.releaseIPs(target)
+		return nil, true, nil
+	}
 	if notification || (action != ifs.POST && action != ifs.PUT && action != ifs.PATCH) {
 		return nil, true, nil
 	}
@@ -156,4 +164,13 @@ func (this *TargetCallback) validateNewIP(target *l8tpollaris.L8PTarget) error {
 		}
 	}
 	return nil
+}
+
+// releaseIPs frees the addresses that validateNewIP registered for the target.
+func (this *TargetCallback) releaseIPs(target *l8tpollaris.L8PTarget) {
+	for _, host := range target.Hosts {
+		for _, p := range host.Configs {
+			this.addressValidation.Delete(p.Addr)
+		}
+	}
 }
